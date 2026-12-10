@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -75,6 +76,7 @@ class _PreparedCase:
     publication_c2w: np.ndarray | None = None
     publication_pixel_frames: int | None = None
     repeat_first_frame: bool = False
+    source_c2w: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -347,6 +349,57 @@ def _authoritative_publication_c2w(
             "camera publication frames are outside the authoritative trajectory"
         )
     return np.ascontiguousarray(matrices[source_indices], dtype=np.float64)
+
+
+def _condition_source_c2w(
+    payload: bytes,
+    *,
+    array_key: str,
+    source_frame_indices: Sequence[int],
+) -> np.ndarray | None:
+    """Select the absolute source C2W rows of one inference window, when available.
+
+    Unlike :func:`_authoritative_publication_c2w`, this helper never rejects a
+    sample: sources that are not absolute C2W simply publish no source window.
+    """
+
+    try:
+        matrices, storage = load_camera_npz(payload, array_key)
+    except DataContractError:
+        return None
+    if storage != "absolute_c2w":
+        return None
+    source_indices = np.asarray(tuple(source_frame_indices), dtype=np.int64)
+    if (
+        source_indices.ndim != 1
+        or not len(source_indices)
+        or source_indices.min(initial=0) < 0
+        or source_indices.max(initial=0) >= len(matrices)
+    ):
+        return None
+    return np.ascontiguousarray(matrices[source_indices], dtype=np.float32)
+
+
+def _encode_png_rgb(rgb: np.ndarray) -> bytes:
+    """Encode one HxWx3 uint8 image as PNG using only the standard library."""
+
+    import struct
+    import zlib
+
+    height, width = int(rgb.shape[0]), int(rgb.shape[1])
+    scanlines = b"".join(b"\x00" + np.ascontiguousarray(rgb[row]).tobytes() for row in range(height))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(scanlines, 6))
+        + chunk(b"IEND", b"")
+    )
 
 
 def _source_rollout_latent_frames(
@@ -1122,6 +1175,11 @@ class CudaWanGenerationAdapter:
             publication_c2w=publication_c2w,
             publication_pixel_frames=publication_pixel_frames,
             repeat_first_frame=repeat_first_frame,
+            source_c2w=_condition_source_c2w(
+                raw.members["camera_member"],
+                array_key=configured_array_key,
+                source_frame_indices=descriptor.sample_plan.source_frame_indices,
+            ),
         )
 
     def weight_id(self, role: str) -> str:
@@ -1632,6 +1690,87 @@ class CudaWanGenerationAdapter:
         }
         return first_latent, condition, camera, model_y
 
+    def _condition_artifacts(
+        self,
+        case: InferenceCase,
+        prepared: _PreparedCase,
+        camera: Mapping[str, Any],
+    ) -> dict[str, bytes]:
+        """Publish every model input of one sample next to its generated videos."""
+
+        import torch
+
+        frame = (
+            prepared.pixels[0]
+            .detach()
+            .to(device="cpu", dtype=torch.float32)
+            .mul(0.5)
+            .add(0.5)
+            .clamp_(0.0, 1.0)
+            .mul_(255.0)
+            .round()
+            .to(torch.uint8)
+            .permute(1, 2, 0)
+            .contiguous()
+            .numpy()
+        )
+        viewmats = camera["viewmats"][0].detach().to(device="cpu", dtype=torch.float32).numpy()
+        intrinsics = camera["K"][0].detach().to(device="cpu", dtype=torch.float32).numpy()
+        source_c2w = prepared.source_c2w
+        camera_buffer = io.BytesIO()
+        np.savez(
+            camera_buffer,
+            viewmats=np.ascontiguousarray(viewmats, dtype=np.float32),
+            intrinsics=np.ascontiguousarray(intrinsics, dtype=np.float32),
+            **({"source_c2w": source_c2w} if source_c2w is not None else {}),
+        )
+        summary = {
+            "schema": "solarwm.wan22-inference-conditions.v1",
+            "sample_id": case.sample_id,
+            "prompt": case.prompt,
+            "start_frame": int(case.start_frame),
+            "noise_seed": int(case.noise_seed),
+            "reference_frame": {
+                "artifact": "condition_reference_frame.png",
+                "shape": [int(value) for value in frame.shape],
+                "source": "source video frame at start_frame, resized to the model resolution",
+            },
+            "camera": {
+                "artifact": "condition_camera.npz",
+                "viewmats": (
+                    "world-to-camera matrices relative to the first frame; rows are ordered by "
+                    "latent frame and the pose of latent frame i is repeated in rows "
+                    "[i*frame_sequence_length, (i+1)*frame_sequence_length)"
+                ),
+                "viewmats_shape": [int(value) for value in viewmats.shape],
+                "frame_sequence_length": int(self.config["model"]["frame_sequence_length"]),
+                "intrinsics": (
+                    "fixed normalized pinhole intrinsics, identical for every frame"
+                ),
+                "intrinsics_values": {
+                    "fx": float(intrinsics[0, 0, 0]),
+                    "fy": float(intrinsics[0, 1, 1]),
+                    "cx": float(intrinsics[0, 0, 2]),
+                    "cy": float(intrinsics[0, 1, 2]),
+                },
+                "source_c2w": (
+                    "absolute source camera-to-world matrices of the source window, "
+                    "one 4x4 matrix per source frame"
+                    if source_c2w is not None
+                    else None
+                ),
+                "source_c2w_shape": (
+                    [int(value) for value in source_c2w.shape] if source_c2w is not None else None
+                ),
+            },
+        }
+        return {
+            "condition.json": canonical_json(summary),
+            "condition_prompt.txt": str(case.prompt).encode("utf-8"),
+            "condition_reference_frame.png": _encode_png_rgb(frame),
+            "condition_camera.npz": camera_buffer.getvalue(),
+        }
+
     def _noise(self, shape: Sequence[int], generator: Any) -> Any:
         import torch
 
@@ -1967,6 +2106,7 @@ class CudaWanGenerationAdapter:
                 "compare.mp4": compare,
                 "video.mp4": video,
                 "schedule.json": canonical_json(dict(schedule)),
+                **self._condition_artifacts(case, prepared, camera),
             },
             shape=tuple(int(value) for value in decoded.shape),
             dtype=str(decoded.dtype).removeprefix("torch."),

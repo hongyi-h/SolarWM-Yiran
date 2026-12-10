@@ -204,6 +204,7 @@ def validate_stage2_contract(config: Mapping[str, Any]) -> tuple[RoleInitializat
             "Stage2 training validation must be LIVE-only or LIVE then EMA; "
             "standalone fixed-length inference requires LIVE then EMA"
         )
+    common_rollout: int | None = None
     for item in passes:
         if (
             not isinstance(item, Mapping)
@@ -211,10 +212,20 @@ def validate_stage2_contract(config: Mapping[str, Any]) -> tuple[RoleInitializat
             or int(item.get("num_inference_steps", 0)) != 4
         ):
             raise BackendContractError("Stage2 validation uses self_forcing NFE4 only")
-        if not camera_length and int(item.get("rollout_latent_frames", 0)) != 60:
-            raise BackendContractError(
-                "Stage2 validation requires the common 60-latent collective horizon"
-            )
+        if not camera_length:
+            rollout = int(item.get("rollout_latent_frames", 0))
+            # Training validation keeps the published 60-latent protocol. Standalone
+            # fixed-length inference may publish any horizon shared by every pass.
+            if common_rollout is None:
+                common_rollout = rollout
+            if training and rollout != 60:
+                raise BackendContractError(
+                    "Stage2 validation requires the common 60-latent collective horizon"
+                )
+            if rollout < 1 or rollout != common_rollout:
+                raise BackendContractError(
+                    "Stage2 fixed-length inference passes must share one positive rollout_latent_frames"
+                )
 
     # A training launch initializes three independent roles.  Standalone
     # inference instead opens the atomic Stage2 ``model.pt`` commit marker and

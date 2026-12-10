@@ -969,6 +969,10 @@ def _stage2_generated_sample(
 
     if camera_artifact is not None:
         artifacts["camera.npy"] = camera_artifact
+    # Stage2 builds its own artifacts, so publish the model inputs here as well.
+    condition_artifacts = getattr(provider, "_condition_artifacts", None)
+    if callable(condition_artifacts):
+        artifacts.update(condition_artifacts(case, prepared, camera))
     return GeneratedSample(
         artifacts=artifacts,
         shape=shape,
