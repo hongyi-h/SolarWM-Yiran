@@ -1,0 +1,195 @@
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.5cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\definecolor{accentblue}{RGB}{24, 78, 119}
+\definecolor{subgray}{RGB}{90, 98, 106}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=accentblue,
+    urlcolor=accentblue
+}
+
+\title{\textbf{\color{accentblue}Test-Time Training via Forward-Reverse Trajectory Divergence for Mitigating Drift in Autoregressive Video Generation}}
+\author{Technical Method Specification}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Autoregressive (AR) video diffusion and flow-matching models suffer from exposure bias, wherein small prediction errors compound across sequential generation steps and manifest as visual drift, flickering, or semantic degradation. We formulate a two-stage framework that leverages forward-reverse trajectory comparison as an internal, reference-free signal for Test-Time Training (TTT). First, during post-training, the model is equipped with explicit temporal direction conditioning and trained on time-reversed corrective trajectories so that forward and reverse rollouts share homologous error dynamics. Second, during inference, a fixed-length reverse rollback is triggered at intermediate checkpoints to extract a dominant drift proxy direction $\hat{\mathbf{v}}$ from the divergence vector $\mathbf{d}_k = \mathbf{h}_k^{\text{rev}} - \mathbf{h}_k^{\text{fwd}}$. Lightweight Low-Rank Adaptation (LoRA) parameters $\phi$ are then updated via a restrained projection-based objective that suppresses excessive deviation along $\hat{\mathbf{v}}$ while preserving natural motion dynamics.
+\end{abstract}
+
+\section{Overview and Notation}
+
+Let $f_{\theta}$ denote an autoregressive video generative model parameterized by frozen base weights $\theta_0$ and test-time adaptable LoRA weights $\phi$ (initialized at $\phi^{(0)} = \mathbf{0}$). Generation proceeds sequentially over discrete temporal indices (frames or latent chunks). To ensure complete clarity throughout the mathematical formulation, Table~\ref{tab:notation} summarizes all symbols used in this document.
+
+\begin{table}[h]
+\centering
+\caption{Summary of mathematical notation and symbol definitions.}
+\label{tab:notation}
+\vspace{4pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Symbol} & \textbf{Definition and Role} \\
+\midrule
+$t, k$ & Temporal indices (frame or chunk indices) along the original video timeline. \\
+$k_{\text{start}}$ & Anchor index in the forward rollout where a reverse rollback is triggered. \\
+$L, m$ & Fixed reverse rollback horizon $L$ and local rollback step index $m \in \{1, \dots, L\}$. \\
+$\mathcal{W}$ & Aligned comparison window of original indices $k = k_{\text{start}} - m$ for $m \in \{1, \dots, L\}$. \\
+$\mathbf{h}_t^{\star} \in \mathbb{R}^D$ & Ideal, drift-free feature representation at index $t$ in a $D$-dimensional feature space. \\
+$\mathbf{h}_t^{\text{fwd}}, \mathbf{h}_k^{\text{rev}}$ & Feature representations produced by the forward rollout and reverse rollback, respectively. \\
+$\mathbf{e}_t^{\text{fwd}}, \mathbf{e}_k^{\text{rev}}$ & Cumulative drift (error) vectors relative to $\mathbf{h}^{\star}$ for forward and reverse trajectories. \\
+$\mathbf{J}_t^{\text{fwd}}, \tilde{\mathbf{J}}_k^{\text{rev}}$ & Local state-transition Jacobian matrices governing error propagation in forward/reverse directions. \\
+$\boldsymbol{\eta}_t^{\text{fwd}}, \boldsymbol{\eta}_k^{\text{rev}}$ & Single-step local error vectors injected at step $t$ or $k$. \\
+$\mathbf{d}_k, m_k$ & Feature divergence vector $\mathbf{d}_k = \mathbf{h}_k^{\text{rev}} - \mathbf{h}_k^{\text{fwd}}$ and its Euclidean magnitude $m_k = \|\mathbf{d}_k\|_2$. \\
+$\Delta m_k, w_k$ & Positive step-wise divergence growth $\Delta m_k = \max(0, m_k - m_{k-1})$ and aggregation weight. \\
+$\hat{\mathbf{v}} \in \mathbb{R}^D$ & Unit-norm dominant drift proxy direction extracted across window $\mathcal{W}$. \\
+$\theta_0, \phi$ & Frozen pre-trained backbone parameters and lightweight LoRA parameters updated during TTT. \\
+$\mathbf{h}_k(\phi)$ & Feature representation at index $k$ evaluated under current LoRA parameters $\phi$. \\
+$\mathbf{h}_k^{\text{ref}}, \mathbf{h}_k^{\text{init}}$ & Detached reference feature target and detached initial feature $\text{sg}(\mathbf{h}_k(\phi^{(0)}))$ before TTT. \\
+$\delta, \lambda_{\text{grow}}, \lambda_{\text{anc}}$ & Projection tolerance margin and loss balancing coefficients. \\
+$\eta_{\text{TTT}}$ & Step size (learning rate) for test-time gradient descent on LoRA weights $\phi$. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Dynamical Modeling of Autoregressive Drift}
+
+\subsection{First-Order Linearized Error Propagation}
+
+In a $D$-dimensional representation space (such as DiT hidden states, 3D VAE latent features, or pooled visual encoder embeddings), let $\mathbf{h}_t^{\star} \in \mathbb{R}^D$ denote the ideal, drift-free trajectory state at step $t$. During forward autoregressive inference, the generated state $\mathbf{h}_t^{\text{fwd}}$ deviates from $\mathbf{h}_t^{\star}$ by a cumulative drift vector:
+\begin{equation}
+\mathbf{e}_t^{\text{fwd}} \triangleq \mathbf{h}_t^{\text{fwd}} - \mathbf{h}_t^{\star}.
+\end{equation}
+
+Let $F_t^{\text{fwd}}(\cdot)$ denote the effective state-transition mapping conditioned on preceding context. Assuming $\mathbf{h}_t^{\star} = F_t^{\text{fwd}}(\mathbf{h}_{t-1}^{\star})$ and applying a first-order Taylor expansion around the operating point $\mathbf{h}_{t-1}^{\star}$, the drift vector evolves recursively as:
+\begin{equation}
+\label{eq:fwd_drift}
+\mathbf{e}_t^{\text{fwd}} \approx \mathbf{J}_t^{\text{fwd}}\,\mathbf{e}_{t-1}^{\text{fwd}} + \boldsymbol{\eta}_t^{\text{fwd}},
+\end{equation}
+where:
+\begin{itemize}
+    \item $\mathbf{J}_t^{\text{fwd}} = \left.\frac{\partial F_t^{\text{fwd}}}{\partial \mathbf{h}}\right|_{\mathbf{h}_{t-1}^{\star}} \in \mathbb{R}^{D \times D}$ is the \textbf{local state-transition Jacobian matrix}. It characterizes how preceding error $\mathbf{e}_{t-1}^{\text{fwd}}$ is amplified, attenuated, or rotated at the specific state and temporal step $t$. Equation~\eqref{eq:fwd_drift} serves as a compact first-order approximation whenever step $t$ depends on preceding generated states (whether via full KV history, sliding windows, or chunk-wise conditioning).
+    \item $\boldsymbol{\eta}_t^{\text{fwd}} \in \mathbb{R}^D$ is the \textbf{single-step local innovation error} newly injected at step $t$ due to model approximation limits, context mismatch, or sampling stochasticity. When local singular values of $\mathbf{J}_t^{\text{fwd}}$ remain bounded, isolated impulses $\boldsymbol{\eta}_t^{\text{fwd}}$ (such as transient frame flickering) may partially decay in subsequent frames; when singular values exceed unity along sensitive subspaces, errors compound into persistent drift.
+\end{itemize}
+
+\subsection{Reverse Rollback Dynamics and Observable Divergence}
+
+Suppose at an intermediate anchor frame $k_{\text{start}}$, the model executes a reverse rollback of fixed horizon $L$, generating states corresponding to original indices $k = k_{\text{start}} - m$ for $m = 1, \dots, L$. Defining the reverse drift vector as $\mathbf{e}_k^{\text{rev}} \triangleq \mathbf{h}_k^{\text{rev}} - \mathbf{h}_k^{\star}$, the backward error evolution follows an analogous recursion:
+\begin{equation}
+\label{eq:rev_drift}
+\mathbf{e}_k^{\text{rev}} \approx \tilde{\mathbf{J}}_k^{\text{rev}}\,\mathbf{e}_{k+1}^{\text{rev}} + \boldsymbol{\eta}_k^{\text{rev}},
+\end{equation}
+where $\tilde{\mathbf{J}}_k^{\text{rev}}$ and $\boldsymbol{\eta}_k^{\text{rev}}$ denote the reverse transition Jacobian and single-step local error, respectively, and $\mathbf{e}_{k_{\text{start}}}^{\text{rev}} = \mathbf{e}_{k_{\text{start}}}^{\text{fwd}}$ at the shared anchor state.
+
+Because the ideal state $\mathbf{h}_k^{\star}$ is unobservable at test time, we compute the \textbf{directed feature divergence vector} pointing from the forward state $\mathbf{h}_k^{\text{fwd}}$ toward the further-deviated reverse state $\mathbf{h}_k^{\text{rev}}$:
+\begin{equation}
+\label{eq:diff_vec}
+\mathbf{d}_k \triangleq \mathbf{h}_k^{\text{rev}} - \mathbf{h}_k^{\text{fwd}} = \mathbf{e}_k^{\text{rev}} - \mathbf{e}_k^{\text{fwd}}.
+\end{equation}
+Substituting Equations~\eqref{eq:fwd_drift} and~\eqref{eq:rev_drift} into Equation~\eqref{eq:diff_vec} yields:
+\begin{equation}
+\label{eq:diff_expansion}
+\mathbf{d}_k \approx \big(\tilde{\mathbf{J}}_k^{\text{rev}}\,\mathbf{e}_{k+1}^{\text{rev}} - \mathbf{J}_k^{\text{fwd}}\,\mathbf{e}_{k-1}^{\text{fwd}}\big) + \big(\boldsymbol{\eta}_k^{\text{rev}} - \boldsymbol{\eta}_k^{\text{fwd}}\big).
+\end{equation}
+
+\paragraph{Why $\mathbf{d}_k$ Acts as a Drift Proxy Without Requiring Exact Operator Equality.}
+Because forward and reverse rollouts operate under opposite temporal arrows and distinct conditioning histories, strict microscopic equality ($\mathbf{J}_k^{\text{fwd}} = \tilde{\mathbf{J}}_k^{\text{rev}}$ and $\boldsymbol{\eta}_k^{\text{fwd}} = \boldsymbol{\eta}_k^{\text{rev}}$) is neither expected nor required. Instead, when both directions share the same autoregressive backbone and degradation mechanisms (\textit{drift homology}), $\mathbf{d}_k$ isolates the dominant subspace along which autoregressive rollout error compounds and diverges, providing a practical proxy direction rather than an exact ground-truth error vector.
+
+\section{Stage 1: Post-Training for Forward-Reverse Drift Homology}
+
+To prevent reverse rollouts from collapsing into out-of-distribution artifacts—which would corrupt $\mathbf{d}_k$ with unrelated failure modes—we post-train the autoregressive backbone so that forward and reverse rollouts exhibit homologous dynamics.
+
+\begin{enumerate}
+    \item \textbf{Explicit Temporal Direction Conditioning:} Rather than relying solely on heavily altered text prefixes (e.g., prepending \texttt{"the inverse video of:"}) that shift cross-attention operating points, we introduce an explicit direction conditioning embedding/token $c_{\text{dir}} \in \{c_{\text{fwd}}, c_{\text{rev}}\}$ alongside reversed text descriptions. Both directions share the exact same block-causal DiT architecture and flow/score-matching objective.
+    \item \textbf{BAgger-Style Corrective Reverse Training:} Following Backwards Aggregation (BAgger), we periodically sample forward rollouts $(x^1, \hat{x}^{2:N})$ from the model, reverse their temporal order into $(\hat{x}^{N:2}, x^1)$, and fine-tune with block-causal diffusion forcing. Leading drifted chunks serve as clean conditioning prefixes with zero loss weight, while denoising loss is computed on subsequent frames. This teaches the model to transition smoothly from drifted states back toward higher-fidelity manifolds under $c_{\text{rev}}$.
+    \item \textbf{Lightweight Short-Horizon Cycle Consistency (Optional):} From intermediate states, a short $K$-step forward rollout followed by a $K$-step reverse rollback (or vice versa) can be regularized with a mild feature consistency loss, encouraging local forward and reverse transition operators to align on the data manifold.
+\end{enumerate}
+
+\section{Stage 2: Test-Time Training (TTT) Framework}
+
+\subsection{Fixed-Horizon Rollback and Index Alignment}
+
+Unconstrained reverse generation can terminate at arbitrary lengths (e.g., 30 forward frames versus 20 reverse frames), causing index misalignment. To guarantee one-to-one frame correspondence, reverse generation is executed as a \textbf{fixed-length rollback window} of $L$ steps:
+\begin{itemize}
+    \item Trigger TTT when forward generation reaches a long-horizon checkpoint $k_{\text{start}}$ (e.g., crossing a sliding-window boundary or exceeding a stability threshold).
+    \item Conditioned on the forward anchor state at $k_{\text{start}}$ and reverse conditioning $c_{\text{rev}}$, generate $L$ reverse steps indexed locally by $m \in \{1, \dots, L\}$.
+    \item Map each rollback step $m$ to its exact counterpart index $k = k_{\text{start}} - m$ in the forward sequence, forming the aligned comparison set $\mathcal{W} = \{k_{\text{start}} - L, \dots, k_{\text{start}} - 1\}$.
+\end{itemize}
+
+\subsection{Divergence-Growth-Weighted Drift Direction Extraction}
+
+For each aligned index $k \in \mathcal{W}$, we compute the divergence vector and its Euclidean norm:
+\begin{equation}
+\mathbf{d}_k = \mathbf{h}_k^{\text{rev}} - \mathbf{h}_k^{\text{fwd}}, \qquad m_k = \|\mathbf{d}_k\|_2.
+\end{equation}
+
+Rather than normalizing each $\mathbf{d}_k$ individually and taking an unweighted average—which gives small noisy fluctuations the same influence as severe drift and fails to distinguish static offsets from compounding divergence—we weight each frame by its \textbf{positive step-wise divergence growth}:
+\begin{equation}
+\Delta m_k = \max\big(0,\; m_k - m_{k-1}\big), \qquad w_k = \Delta m_k + \epsilon,
+\end{equation}
+where $\epsilon > 0$ (e.g., $10^{-6}$) prevents zero division when divergence plateaus. Frames where the gap between forward and reverse trajectories actively widens receive higher weights, filtering out isolated transient flickers that immediately recover.
+
+The aggregated raw drift vector and unit-norm dominant drift direction $\hat{\mathbf{v}} \in \mathbb{R}^D$ are computed under \texttt{stop\_gradient} ($\text{sg}(\cdot)$):
+\begin{equation}
+\label{eq:v_hat}
+\mathbf{v}_{\text{raw}} = \text{sg}\!\left(\frac{\sum_{k \in \mathcal{W}} w_k\,\mathbf{d}_k}{\sum_{k \in \mathcal{W}} w_k + \epsilon_0}\right), \qquad \hat{\mathbf{v}} = \frac{\mathbf{v}_{\text{raw}}}{\|\mathbf{v}_{\text{raw}}\|_2 + \epsilon_{\text{norm}}}.
+\end{equation}
+Additionally, a directional consistency gate checks the mean pairwise cosine similarity among $\{\mathbf{d}_k\}_{k \in \mathcal{W}}$; if cosine consistency falls below a threshold $\tau_{\text{cos}}$, the divergence is treated as unstructured transient noise and TTT updates are skipped or attenuated.
+
+\subsection{Restrained Projection-Based TTT Objective}
+
+Any feature perturbation $\Delta\mathbf{h} = \mathbf{h}_k(\phi) - \mathbf{h}_k^{\text{ref}}$ decomposes orthogonally into a component parallel to the drift proxy $\hat{\mathbf{v}}$ and a component orthogonal to $\hat{\mathbf{v}}$:
+\begin{equation}
+\Delta\mathbf{h} = \underbrace{\big(\hat{\mathbf{v}}\hat{\mathbf{v}}^\top\big)\Delta\mathbf{h}}_{\text{drift-aligned component}} + \underbrace{\big(\mathbf{I} - \hat{\mathbf{v}}\hat{\mathbf{v}}^\top\big)\Delta\mathbf{h}}_{\text{drift-orthogonal motion/content}}.
+\end{equation}
+Minimizing full-space MSE ($\|\Delta\mathbf{h}\|_2^2$) penalizes legitimate temporal motion and induces visual over-smoothing. Instead, we minimize only the excess projection along $\hat{\mathbf{v}}$ using a dead-zone margin $\delta \ge 0$:
+\begin{equation}
+\label{eq:loss_proj}
+\mathcal{L}_{\text{proj}}(\phi) = \frac{1}{|\mathcal{W}|} \sum_{k \in \mathcal{W}} \max\!\Big(0,\; \big|\hat{\mathbf{v}}^\top\big(\mathbf{h}_k(\phi) - \mathbf{h}_k^{\text{ref}}\big)\big| - \delta\Big)^2.
+\end{equation}
+Here, $\mathbf{h}_k^{\text{ref}}$ is a detached reference representation (e.g., $\text{sg}(\mathbf{h}_k^{\text{fwd}})$ when adapting the reverse/rollout branch, or a high-confidence anchor state), and $\delta$ tolerates benign directional discrepancy caused by causal ordering differences.
+
+To ensure stability during test-time adaptation, we combine $\mathcal{L}_{\text{proj}}(\phi)$ with two auxiliary regularizers:
+\begin{enumerate}
+    \item \textbf{Divergence-Growth Suppression Loss $\mathcal{L}_{\text{grow}}(\phi)$:} Penalizes step-to-step expansion of the forward-reverse gap across consecutive frames in $\mathcal{W}$:
+    \begin{equation}
+    \mathcal{L}_{\text{grow}}(\phi) = \frac{1}{|\mathcal{W}| - 1} \sum_{k = k_{\text{start}}-L+1}^{k_{\text{start}}-1} \max\!\Big(0,\; \big\|\mathbf{h}_k^{\text{rev}}(\phi) - \mathbf{h}_k^{\text{fwd}}\big\|_2 - \big\|\mathbf{h}_{k-1}^{\text{rev}}(\phi) - \mathbf{h}_{k-1}^{\text{fwd}}\big\|_2\Big)^2.
+    \end{equation}
+    \item \textbf{Initial-State Anchor Regularizer $\mathcal{L}_{\text{anc}}(\phi)$:} Prevents over-optimization or representation collapse on a single test video by anchoring adapted features near their pre-TTT values $\mathbf{h}_k^{\text{init}} = \text{sg}(\mathbf{h}_k(\phi^{(0)}))$:
+    \begin{equation}
+    \mathcal{L}_{\text{anc}}(\phi) = \frac{1}{|\mathcal{W}|} \sum_{k \in \mathcal{W}} \big\|\mathbf{h}_k(\phi) - \mathbf{h}_k^{\text{init}}\big\|_2^2.
+    \end{equation}
+\end{enumerate}
+
+The complete Test-Time Training objective is:
+\begin{equation}
+\label{eq:loss_total}
+\mathcal{L}_{\text{TTT}}(\phi) = \mathcal{L}_{\text{proj}}(\phi) + \lambda_{\text{grow}}\,\mathcal{L}_{\text{grow}}(\phi) + \lambda_{\text{anc}}\,\mathcal{L}_{\text{anc}}(\phi),
+\end{equation}
+where $\lambda_{\text{grow}} > 0$ and $\lambda_{\text{anc}} > 0$ weight growth suppression and anchor stability, respectively.
+
+\subsection{LoRA Gradient Update Mechanics}
+
+During TTT, base weights $\theta_0$ remain completely frozen. For any frame $k$ where the projection exceeds margin $\delta$, the gradient of the quadratic projection term $l_k(\phi) = \frac{1}{2}\big[\hat{\mathbf{v}}^\top(\mathbf{h}_k(\phi) - \mathbf{h}_k^{\text{ref}})\big]^2$ with respect to LoRA parameters $\phi$ factors via the chain rule as:
+\begin{equation}
+\nabla_{\phi} l_k(\phi) = \underbrace{\Big[\hat{\mathbf{v}}^\top\big(\mathbf{h}_k(\phi) - \mathbf{h}_k^{\text{ref}}\big)\Big]}_{\text{signed drift projection residual}} \cdot \underbrace{\left(\frac{\partial \mathbf{h}_k(\phi)}{\partial \phi}\right)^{\!\top} \hat{\mathbf{v}}}_{\text{LoRA sensitivity along }\hat{\mathbf{v}}}.
+\end{equation}
+LoRA weights are updated over a small budget of $S$ steps (typically $S \in \{1, 2, 3\}$) with a conservative learning rate $\eta_{\text{TTT}}$:
+\begin{equation}
+\phi^{(s+1)} = \phi^{(s)} - \eta_{\text{TTT}}\,\nabla_{\phi} \mathcal{L}_{\text{TTT}}\big(\phi^{(s)}\big), \qquad s = 0, \dots, S-1.
+\end{equation}
+Once updated, $\phi^{(S)}$ is retained for subsequent autoregressive generation chunks, attenuating error amplification along $\hat{\mathbf{v}}$ without compromising visual fidelity or motion diversity.
+
+\end{document}

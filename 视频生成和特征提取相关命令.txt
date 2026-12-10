@@ -1,0 +1,73 @@
+调整生成帧数：
+120 帧正向 + 117 帧回退，共 237 帧：
+source /workspace/solarwm-env.sh
+
+构建condition（--frames 237 --turn 120，这两个参数分别指总帧数和转折点，正向120帧）：
+$V/python tools/build_backtrack_condition.py \
+  --source-root $SOLAR_TEST_ROOT \
+  --source-index $SOLAR_TEST_ROOT/probe/wan-probe.jsonl \
+  --out-root /workspace/solarwm-data/backtrack-237 \
+  --frames 237 --turn 120
+
+视频生成：一共237帧，正向从0-119，回退从120-236
+PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 setsid nohup $V/torchrun --standalone --nproc-per-node=1 -m solar infer --config configs/solar_wm/wan22_ti2v_5b/infer_custom.yaml \
+  --set model.base_path=$SOLAR_MODEL_ROOT/SolarWM-5B-base \
+  --set checkpoint.path=$SOLAR_MODEL_ROOT/SolarWM-5B-sgf-stage2-81f \
+  --set data.index_root=/workspace/solarwm-data/backtrack-237/probe \
+  --set data.test_index=wan-backtrack.jsonl \
+  --set data.transport.root=/workspace/solarwm-data/backtrack-237 \
+  --set validation.sample_count=3 \
+  --set validation.fixed_plan_pixel_frames=237 \
+  --set 'validation.passes=[{name: live_self_forcing_nfe4, weights: live, mode: autoregressive, solver: self_forcing, num_inference_steps: 4, rollout_latent_frames: 60}, {name: ema_self_forcing_nfe4, weights: ema, mode: autoregressive, solver: self_forcing, num_inference_steps: 4, rollout_latent_frames: 60}]' \
+  --set inference.run_id=backtrack-237 \
+  --set runtime.output_dir=/workspace/solarwm-outputs/wan5-237-backtrack \
+  > /workspace/infer-backtrack-237.log 2>&1 &
+
+特征提取：全部特征
+HF_HUB_OFFLINE=1 $V/python tools/extract_backtrack_features.py \
+  --run-root /workspace/solarwm-outputs/wan5-237-backtrack --pass ema_self_forcing_nfe4 \
+  --source-root $SOLAR_TEST_ROOT --source-index $SOLAR_TEST_ROOT/probe/wan-probe.jsonl \
+  --vae $SOLAR_MODEL_ROOT/SolarWM-5B-base/vae/Wan2.2_VAE.pth \
+  --dino-path /workspace/solarwm-data/models/dinov2-base \
+  --out-root /workspace/solarwm-features/backtrack-237 \
+  --frames 237 --turn 120
+
+分析提取的特征向量、差距向量
+$V/python tools/compare_patch_features.py --features-root /workspace/solarwm-features/backtrack-237
+
+
+正向帧数（turn）	总帧数	回退帧数	L
+60				117		57		30
+120				237		117		60
+150				297		147		75
+240				477		237		120
+
+注意：总帧数 必须是 1 + 4×(L−1)，其中 L 是 3 的倍数且不小于 21
+
+
+
+特征提取：忽略指定长方形区域（--rect 312 140 240 260）的patch，总帧数597
+HF_HUB_OFFLINE=1 $V/python tools/extract_backtrack_features.py \
+  --run-root /workspace/solarwm-outputs/wan5-597-backtrack --pass ema_self_forcing_nfe4 \
+  --source-root $SOLAR_TEST_ROOT --source-index $SOLAR_TEST_ROOT/probe/wan-probe.jsonl \
+  --vae $SOLAR_MODEL_ROOT/SolarWM-5B-base/vae/Wan2.2_VAE.pth \
+  --dino-path /workspace/solarwm-data/models/dinov2-base \
+  --out-root /workspace/solarwm-features/backtrack-597-masked \
+  --frames 597 --turn 300 \
+  --rect 312 140 240 260
+
+分析提取的特征向量、差距向量
+$V/python tools/compare_patch_features.py --features-root /workspace/solarwm-features/backtrack-597-masked
+
+特征提取：忽略指定长方形区域（--rect 312 140 240 260）的patch，总帧数237
+HF_HUB_OFFLINE=1 $V/python tools/extract_backtrack_features.py \
+  --run-root /workspace/solarwm-outputs/wan5-237-backtrack --pass ema_self_forcing_nfe4 \
+  --source-root $SOLAR_TEST_ROOT --source-index $SOLAR_TEST_ROOT/probe/wan-probe.jsonl \
+  --vae $SOLAR_MODEL_ROOT/SolarWM-5B-base/vae/Wan2.2_VAE.pth \
+  --dino-path /workspace/solarwm-data/models/dinov2-base \
+  --out-root /workspace/solarwm-features/backtrack-237-masked \
+  --frames 237 --turn 120 \
+  --rect 312 140 240 260
+
+分析提取的特征向量、差距向量
+$V/python tools/compare_patch_features.py --features-root /workspace/solarwm-features/backtrack-237-masked --show 20 60 110
